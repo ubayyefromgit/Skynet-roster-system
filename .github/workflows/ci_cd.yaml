@@ -1,0 +1,86 @@
+name: Skynet CI/CD Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-test-eval:
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: skynet
+          POSTGRES_PASSWORD: skynet
+          POSTGRES_DB: skynet_roster
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U skynet"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v3
+
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v4
+      with:
+        python-version: "3.11"
+
+    - name: Install Dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install flake8 pytest httpx
+
+    - name: Run Database Migrations
+      env:
+        DATABASE_URL: postgresql+asyncpg://skynet:skynet@localhost:5432/skynet_roster
+        REDIS_URL: redis://localhost:6379
+      run: |
+        alembic upgrade head
+
+    - name: Run Linting (Flake8)
+      run: |
+        # Stop the build if there are Python syntax errors or undefined names
+        flake8 app/ --count --select=E9,F63,F7,F82 --show-source --statistics
+        # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
+        flake8 app/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+
+    - name: Run Unit & Integration Tests
+      env:
+        DATABASE_URL: postgresql+asyncpg://skynet:skynet@localhost:5432/skynet_roster
+        REDIS_URL: redis://localhost:6379
+        PYTHONPATH: .
+      run: |
+        pytest tests/
+
+    - name: Run Evaluation Harness (Deterministic Correctness)
+      env:
+        DATABASE_URL: postgresql+asyncpg://skynet:skynet@localhost:5432/skynet_roster
+        REDIS_URL: redis://localhost:6379
+      run: |
+        # Runs the basic week scenario and fails if constraints violated
+        python -m evaluations.drive basic_week
+
+    - name: Docker Build Verification
+      run: |
+        docker build -f docker/Dockerfile .
